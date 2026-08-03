@@ -1402,3 +1402,256 @@ fn gpt5_base_matches_rs(model: &str, token: &str) -> bool {
 #[cfg(test)]
 #[path = "generated_model_capabilities_tests.rs"]
 mod tests;
+
+// ---------------------------------------------------------------------------
+// Pricing axis — provider-agnostic USD/token rates
+// ---------------------------------------------------------------------------
+
+/// Per-model token pricing in USD per million tokens.
+/// All fields are USD / 1,000,000 tokens.
+///
+/// `null` fields mean the provider has not published a price for that token
+/// category — never treat them as zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_usd_per_mtok: f64,
+    pub output_usd_per_mtok: f64,
+    /// Cache-read price, if published. OpenAI models often omit this.
+    pub cache_read_usd_per_mtok: Option<f64>,
+    /// Cache-write price, if published. OpenAI models often omit this.
+    pub cache_write_usd_per_mtok: Option<f64>,
+}
+
+/// Normalize a raw model ID for pricing lookup:
+/// 1. Strip catalog prefix (goose-, databricks-, etc.) to the family token.
+/// 2. Convert digit-hyphen-digit → digit.digit (goose uses hyphens where
+///    OpenAI uses dots in version numbers, e.g. "gpt-5-6-sol" → "gpt-5.6-sol").
+/// 3. Lowercase.
+pub fn normalize_for_pricing(raw: &str) -> String {
+    let stripped = strip_catalog_prefix(raw);
+    // digit-hyphen-digit → digit.digit (version separator normalization)
+    let mut out = String::with_capacity(stripped.len());
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 2 < bytes.len()
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2].is_ascii_digit()
+        {
+            out.push(bytes[i] as char);
+            out.push('.');
+            i += 2; // skip the '-'; next loop iteration pushes bytes[i+2]
+        } else {
+            out.push(bytes[i].to_ascii_lowercase() as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Look up pricing for a raw model ID.
+///
+/// Returns `None` when the model is unrecognised — callers MUST treat
+/// `None` as "price unknown", never as "price zero".
+///
+/// Resolution order:
+///   1. Databricks-prefixed models always return None (corporate-internal cost).
+///   2. Exact alias match on the normalized alias (strip prefix + normalize separators).
+///   3. Pricing-rule prefix/token match on the same normalized alias.
+pub fn lookup_pricing(raw_model_id: &str) -> Option<ModelPricing> {
+    // Databricks-routed models: cost borne corporately, not visible per-token.
+    if raw_model_id.to_ascii_lowercase().starts_with("databricks-") {
+        return None;
+    }
+
+    let norm_owned = normalize_for_pricing(raw_model_id);
+    let norm = norm_owned.as_str();
+
+    // Step 1: exact alias
+    let exact = match norm {
+        // exact: claude-4.6-sonnet
+        "claude-4.6-sonnet" => Some(ModelPricing {
+            input_usd_per_mtok: 3.0,
+            output_usd_per_mtok: 15.0,
+            cache_read_usd_per_mtok: Some(0.3_f64),
+            cache_write_usd_per_mtok: Some(3.75_f64),
+        }),
+        // exact: gpt-5.6-luna
+        "gpt-5.6-luna" => Some(ModelPricing {
+            input_usd_per_mtok: 0.2,
+            output_usd_per_mtok: 1.2,
+            cache_read_usd_per_mtok: Some(0.02_f64),
+            cache_write_usd_per_mtok: Some(0.25_f64),
+        }),
+        // exact: gpt-5.6-terra
+        "gpt-5.6-terra" => Some(ModelPricing {
+            input_usd_per_mtok: 2.0,
+            output_usd_per_mtok: 12.0,
+            cache_read_usd_per_mtok: Some(0.2_f64),
+            cache_write_usd_per_mtok: Some(2.5_f64),
+        }),
+        _ => None,
+    };
+    if exact.is_some() {
+        return exact;
+    }
+
+    // Step 2: pricing rules (ordered by priority desc)
+    #[allow(clippy::nonminimal_bool)]
+    // rule: claude-fable-5, priority: 20
+    if norm.starts_with("claude-fable-5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 10.0,
+            output_usd_per_mtok: 50.0,
+            cache_read_usd_per_mtok: Some(1.0_f64),
+            cache_write_usd_per_mtok: Some(12.5_f64),
+        });
+    }
+    // rule: claude-sonnet-5, priority: 20
+    if norm.starts_with("claude-sonnet-5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 2.0,
+            output_usd_per_mtok: 10.0,
+            cache_read_usd_per_mtok: Some(0.2_f64),
+            cache_write_usd_per_mtok: Some(2.5_f64),
+        });
+    }
+    // rule: claude-opus-5, priority: 20
+    if norm.starts_with("claude-opus-5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 5.0,
+            output_usd_per_mtok: 25.0,
+            cache_read_usd_per_mtok: Some(0.5_f64),
+            cache_write_usd_per_mtok: Some(6.25_f64),
+        });
+    }
+    // rule: claude-opus-4-8, priority: 20
+    if norm.starts_with("claude-opus-4.8") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 5.0,
+            output_usd_per_mtok: 25.0,
+            cache_read_usd_per_mtok: Some(0.5_f64),
+            cache_write_usd_per_mtok: Some(6.25_f64),
+        });
+    }
+    // rule: claude-opus-4-7, priority: 20
+    if norm.starts_with("claude-opus-4.7") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 5.0,
+            output_usd_per_mtok: 25.0,
+            cache_read_usd_per_mtok: Some(0.5_f64),
+            cache_write_usd_per_mtok: Some(6.25_f64),
+        });
+    }
+    // rule: claude-opus-4-6, priority: 20
+    if norm.starts_with("claude-opus-4.6") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 5.0,
+            output_usd_per_mtok: 25.0,
+            cache_read_usd_per_mtok: Some(0.5_f64),
+            cache_write_usd_per_mtok: Some(6.25_f64),
+        });
+    }
+    // rule: claude-opus-4-5, priority: 20
+    if norm.starts_with("claude-opus-4.5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 5.0,
+            output_usd_per_mtok: 25.0,
+            cache_read_usd_per_mtok: Some(0.5_f64),
+            cache_write_usd_per_mtok: Some(6.25_f64),
+        });
+    }
+    // rule: claude-sonnet-4-6, priority: 20
+    if norm.starts_with("claude-sonnet-4.6") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 3.0,
+            output_usd_per_mtok: 15.0,
+            cache_read_usd_per_mtok: Some(0.3_f64),
+            cache_write_usd_per_mtok: Some(3.75_f64),
+        });
+    }
+    // rule: claude-sonnet-4-5, priority: 20
+    if norm.starts_with("claude-sonnet-4.5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 3.0,
+            output_usd_per_mtok: 15.0,
+            cache_read_usd_per_mtok: Some(0.3_f64),
+            cache_write_usd_per_mtok: Some(3.75_f64),
+        });
+    }
+    // rule: claude-haiku-4-5, priority: 20
+    if norm.starts_with("claude-haiku-4.5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 1.0,
+            output_usd_per_mtok: 5.0,
+            cache_read_usd_per_mtok: Some(0.1_f64),
+            cache_write_usd_per_mtok: Some(1.25_f64),
+        });
+    }
+    // rule: claude-opus-4-1, priority: 20
+    if norm.starts_with("claude-opus-4.1") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 15.0,
+            output_usd_per_mtok: 75.0,
+            cache_read_usd_per_mtok: Some(1.5_f64),
+            cache_write_usd_per_mtok: Some(18.75_f64),
+        });
+    }
+    // rule: gpt-5-pro, priority: 20
+    if gpt5_token_matches_rs(norm, "gpt-5-pro") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 15.0,
+            output_usd_per_mtok: 120.0,
+            cache_read_usd_per_mtok: None,
+            cache_write_usd_per_mtok: None,
+        });
+    }
+    // rule: gpt-5.6, priority: 18
+    if gpt5_token_matches_rs(norm, "gpt-5.6") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 5.0,
+            output_usd_per_mtok: 30.0,
+            cache_read_usd_per_mtok: Some(0.5_f64),
+            cache_write_usd_per_mtok: Some(6.25_f64),
+        });
+    }
+    // rule: gpt-5.5, priority: 18
+    if gpt5_token_matches_rs(norm, "gpt-5.5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 5.0,
+            output_usd_per_mtok: 30.0,
+            cache_read_usd_per_mtok: Some(0.5_f64),
+            cache_write_usd_per_mtok: None,
+        });
+    }
+    // rule: gpt-5.4, priority: 18
+    if gpt5_token_matches_rs(norm, "gpt-5.4") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 2.5,
+            output_usd_per_mtok: 15.0,
+            cache_read_usd_per_mtok: Some(0.25_f64),
+            cache_write_usd_per_mtok: None,
+        });
+    }
+    // rule: gpt-5.1, priority: 18
+    if gpt5_token_matches_rs(norm, "gpt-5.1") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 1.25,
+            output_usd_per_mtok: 10.0,
+            cache_read_usd_per_mtok: Some(0.125_f64),
+            cache_write_usd_per_mtok: None,
+        });
+    }
+    // rule: gpt-5, priority: 10
+    if gpt5_base_matches_rs(norm, "gpt-5") {
+        return Some(ModelPricing {
+            input_usd_per_mtok: 1.25,
+            output_usd_per_mtok: 10.0,
+            cache_read_usd_per_mtok: Some(0.125_f64),
+            cache_write_usd_per_mtok: None,
+        });
+    }
+
+    None
+}

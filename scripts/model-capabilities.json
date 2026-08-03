@@ -7,7 +7,8 @@
     "anthropic_thinking": "https://platform.claude.com/docs/en/build-with-claude/extended-thinking (July 2025)",
     "anthropic_effort": "https://platform.claude.com/docs/en/build-with-claude/effort (July 2025)",
     "openai_reasoning": "https://platform.openai.com/docs/guides/reasoning (July 2025)",
-    "goose_known_models": "goose revision 6789d4af (crates/goose-providers/src/databricks_v2.rs:41-42) \u2014 two IDs: databricks-gpt-5-5, databricks-claude-opus-4-7"
+    "goose_known_models": "goose revision 6789d4af (crates/goose-providers/src/databricks_v2.rs:41-42) \u2014 two IDs: databricks-gpt-5-5, databricks-claude-opus-4-7",
+    "models_dev_pricing": "https://models.dev/api.json (retrieved 2026-08-03, SHA-256 6fd293aec9fc4274cf2ff1d7bdbe180156b8dde9b80dc9cc0c7e72757931c494) \u2014 providers.anthropic and providers.openai cost fields, USD per million tokens"
   },
   "family_tokens": [
     "claude-",
@@ -864,5 +865,261 @@
         "normalization_policy": "none"
       }
     }
-  }
+  },
+  "_comment_pricing": "Pricing manifest: USD per million tokens (usd_per_mtok). null means price unknown \u2014 never emit $0 for an unknown model. Match order: pricing_exact_records (raw alias after prefix strip) \u2192 pricing_rules (prefix/token match on strip-then-normalize alias) \u2192 null (unknown). Databricks routes are internal \u2014 always null.",
+  "pricing_rules": [
+    {
+      "id": "claude-fable-5",
+      "match_kind": "prefix",
+      "match_value": "claude-fable-5",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 10.0,
+        "output": 50.0,
+        "cache_read": 1.0,
+        "cache_write": 12.5
+      },
+      "_source": "models.dev anthropic/claude-fable-5"
+    },
+    {
+      "id": "claude-sonnet-5",
+      "match_kind": "prefix",
+      "match_value": "claude-sonnet-5",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 2.0,
+        "output": 10.0,
+        "cache_read": 0.2,
+        "cache_write": 2.5
+      },
+      "_source": "models.dev anthropic/claude-sonnet-5"
+    },
+    {
+      "id": "claude-opus-5",
+      "match_kind": "prefix",
+      "match_value": "claude-opus-5",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 5.0,
+        "output": 25.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "_source": "models.dev anthropic/claude-opus-5"
+    },
+    {
+      "id": "claude-opus-4-8",
+      "match_kind": "prefix",
+      "match_value": "claude-opus-4.8",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 5.0,
+        "output": 25.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "_source": "models.dev anthropic/claude-opus-4-8"
+    },
+    {
+      "id": "claude-opus-4-7",
+      "match_kind": "prefix",
+      "match_value": "claude-opus-4.7",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 5.0,
+        "output": 25.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "_source": "models.dev anthropic/claude-opus-4-7"
+    },
+    {
+      "id": "claude-opus-4-6",
+      "match_kind": "prefix",
+      "match_value": "claude-opus-4.6",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 5.0,
+        "output": 25.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "_source": "models.dev anthropic/claude-opus-4-6"
+    },
+    {
+      "id": "claude-opus-4-5",
+      "match_kind": "prefix",
+      "match_value": "claude-opus-4.5",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 5.0,
+        "output": 25.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "_source": "models.dev anthropic/claude-opus-4-5"
+    },
+    {
+      "id": "claude-sonnet-4-6",
+      "match_kind": "prefix",
+      "match_value": "claude-sonnet-4.6",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75
+      },
+      "_source": "models.dev anthropic/claude-sonnet-4-6"
+    },
+    {
+      "id": "claude-sonnet-4-5",
+      "match_kind": "prefix",
+      "match_value": "claude-sonnet-4.5",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75
+      },
+      "_source": "models.dev anthropic/claude-sonnet-4-5"
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "match_kind": "prefix",
+      "match_value": "claude-haiku-4.5",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 1.0,
+        "output": 5.0,
+        "cache_read": 0.1,
+        "cache_write": 1.25
+      },
+      "_source": "models.dev anthropic/claude-haiku-4-5"
+    },
+    {
+      "id": "claude-opus-4-1",
+      "match_kind": "prefix",
+      "match_value": "claude-opus-4.1",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 15.0,
+        "output": 75.0,
+        "cache_read": 1.5,
+        "cache_write": 18.75
+      },
+      "_source": "models.dev anthropic/claude-opus-4-1"
+    },
+    {
+      "id": "gpt-5-pro",
+      "match_kind": "gpt5-token",
+      "match_value": "gpt-5-pro",
+      "match_priority": 20,
+      "usd_per_mtok": {
+        "input": 15.0,
+        "output": 120.0,
+        "cache_read": null,
+        "cache_write": null
+      },
+      "_source": "models.dev openai/gpt-5-pro"
+    },
+    {
+      "id": "gpt-5.6",
+      "match_kind": "gpt5-token",
+      "match_value": "gpt-5.6",
+      "match_priority": 18,
+      "usd_per_mtok": {
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.5,
+        "cache_write": 6.25
+      },
+      "_source": "models.dev openai/gpt-5.6 and openai/gpt-5.6-sol (same price)"
+    },
+    {
+      "id": "gpt-5.5",
+      "match_kind": "gpt5-token",
+      "match_value": "gpt-5.5",
+      "match_priority": 18,
+      "usd_per_mtok": {
+        "input": 5.0,
+        "output": 30.0,
+        "cache_read": 0.5,
+        "cache_write": null
+      },
+      "_source": "models.dev openai/gpt-5.5"
+    },
+    {
+      "id": "gpt-5.4",
+      "match_kind": "gpt5-token",
+      "match_value": "gpt-5.4",
+      "match_priority": 18,
+      "usd_per_mtok": {
+        "input": 2.5,
+        "output": 15.0,
+        "cache_read": 0.25,
+        "cache_write": null
+      },
+      "_source": "models.dev openai/gpt-5.4"
+    },
+    {
+      "id": "gpt-5.1",
+      "match_kind": "gpt5-token",
+      "match_value": "gpt-5.1",
+      "match_priority": 18,
+      "usd_per_mtok": {
+        "input": 1.25,
+        "output": 10.0,
+        "cache_read": 0.125,
+        "cache_write": null
+      },
+      "_source": "models.dev openai/gpt-5.1"
+    },
+    {
+      "id": "gpt-5",
+      "match_kind": "gpt5-base",
+      "match_value": "gpt-5",
+      "match_priority": 10,
+      "usd_per_mtok": {
+        "input": 1.25,
+        "output": 10.0,
+        "cache_read": 0.125,
+        "cache_write": null
+      },
+      "_source": "models.dev openai/gpt-5"
+    }
+  ],
+  "pricing_exact_records": [
+    {
+      "raw_alias": "claude-4.6-sonnet",
+      "usd_per_mtok": {
+        "input": 3.0,
+        "output": 15.0,
+        "cache_read": 0.3,
+        "cache_write": 3.75
+      },
+      "_source": "goose alias for claude-sonnet-4-6; models.dev anthropic/claude-sonnet-4-6 prices applied"
+    },
+    {
+      "raw_alias": "gpt-5.6-luna",
+      "usd_per_mtok": {
+        "input": 0.2,
+        "output": 1.2,
+        "cache_read": 0.02,
+        "cache_write": 0.25
+      },
+      "_source": "models.dev openai/gpt-5.6-luna (different price tier from gpt-5.6-sol/base)"
+    },
+    {
+      "raw_alias": "gpt-5.6-terra",
+      "usd_per_mtok": {
+        "input": 2.0,
+        "output": 12.0,
+        "cache_read": 0.2,
+        "cache_write": 2.5
+      },
+      "_source": "models.dev openai/gpt-5.6-terra"
+    }
+  ]
 }

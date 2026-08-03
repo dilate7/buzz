@@ -747,3 +747,184 @@ mod corpus_tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pricing lookup tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod pricing_tests {
+    use crate::generated_model_capabilities::{lookup_pricing, normalize_for_pricing};
+
+    // -----------------------------------------------------------------------
+    // normalize_for_pricing
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_normalize_strips_goose_prefix_and_leaves_name() {
+        assert_eq!(
+            normalize_for_pricing("goose-claude-fable-5"),
+            "claude-fable-5"
+        );
+    }
+
+    #[test]
+    fn test_normalize_converts_digit_hyphen_digit_to_dot() {
+        // goose uses hyphens for OpenAI version separators: gpt-5-6-sol → gpt-5.6-sol
+        assert_eq!(normalize_for_pricing("goose-gpt-5-6-sol"), "gpt-5.6-sol");
+    }
+
+    #[test]
+    fn test_normalize_preserves_non_version_hyphens() {
+        // "claude-fable-5" — the f-a and e-5 boundaries involve a letter, not digit-hyphen-digit
+        assert_eq!(normalize_for_pricing("claude-fable-5"), "claude-fable-5");
+    }
+
+    #[test]
+    fn test_normalize_strips_databricks_prefix() {
+        assert_eq!(
+            normalize_for_pricing("databricks-claude-sonnet-5"),
+            "claude-sonnet-5"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_pricing — Anthropic models (rule-based)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_lookup_pricing_goose_claude_fable5_returns_correct_rates() {
+        let p = lookup_pricing("goose-claude-fable-5").expect("claude-fable-5 must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 10.0);
+        assert_eq!(p.output_usd_per_mtok, 50.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(1.0));
+        assert_eq!(p.cache_write_usd_per_mtok, Some(12.5));
+    }
+
+    #[test]
+    fn test_lookup_pricing_claude_opus5_returns_correct_rates() {
+        let p = lookup_pricing("claude-opus-5").expect("claude-opus-5 must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 5.0);
+        assert_eq!(p.output_usd_per_mtok, 25.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(0.5));
+        assert_eq!(p.cache_write_usd_per_mtok, Some(6.25));
+    }
+
+    #[test]
+    fn test_lookup_pricing_goose_claude_sonnet5_matches_rule() {
+        // goose prefix stripped, then rule prefix-matches "claude-sonnet-5"
+        let p = lookup_pricing("goose-claude-sonnet-5")
+            .expect("goose-claude-sonnet-5 must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 2.0);
+        assert_eq!(p.output_usd_per_mtok, 10.0);
+    }
+
+    #[test]
+    fn test_lookup_pricing_goose_claude_opus48_via_version_normalization() {
+        // "goose-claude-opus-4-8" → stripped → "claude-opus-4-8" → normalized → "claude-opus-4.8"
+        let p = lookup_pricing("goose-claude-opus-4-8")
+            .expect("goose-claude-opus-4-8 must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 5.0);
+        assert_eq!(p.output_usd_per_mtok, 25.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(0.5));
+        assert_eq!(p.cache_write_usd_per_mtok, Some(6.25));
+    }
+
+    #[test]
+    fn test_lookup_pricing_claude_sonnet46_via_rule() {
+        // bare wire ID from Anthropic provider (no goose prefix)
+        let p = lookup_pricing("claude-sonnet-4-6").expect("claude-sonnet-4-6 must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 3.0);
+        assert_eq!(p.output_usd_per_mtok, 15.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(0.3));
+        assert_eq!(p.cache_write_usd_per_mtok, Some(3.75));
+    }
+
+    #[test]
+    fn test_lookup_pricing_claude_haiku45_returns_correct_rates() {
+        let p = lookup_pricing("claude-haiku-4-5").expect("claude-haiku-4-5 must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 1.0);
+        assert_eq!(p.output_usd_per_mtok, 5.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(0.1));
+        assert_eq!(p.cache_write_usd_per_mtok, Some(1.25));
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_pricing — exact alias records
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_lookup_pricing_goose_alias_claude46_sonnet_exact_record() {
+        // "goose-claude-4-6-sonnet" → stripped → "claude-4-6-sonnet"
+        // → normalized → "claude-4.6-sonnet" → exact alias hit
+        let p = lookup_pricing("goose-claude-4-6-sonnet")
+            .expect("goose-claude-4-6-sonnet must have pricing via exact alias");
+        assert_eq!(p.input_usd_per_mtok, 3.0);
+        assert_eq!(p.output_usd_per_mtok, 15.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(0.3));
+        assert_eq!(p.cache_write_usd_per_mtok, Some(3.75));
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_pricing — OpenAI / GPT-5 models
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_lookup_pricing_goose_gpt56_sol_via_version_normalization() {
+        // "goose-gpt-5-6-sol" → stripped → "gpt-5-6-sol" → normalized → "gpt-5.6-sol"
+        // gpt5_token_matches_rs("gpt-5.6-sol", "gpt-5.6") must be true
+        let p = lookup_pricing("goose-gpt-5-6-sol").expect("goose-gpt-5-6-sol must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 5.0);
+        assert_eq!(p.output_usd_per_mtok, 30.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(0.5));
+        assert_eq!(p.cache_write_usd_per_mtok, Some(6.25));
+    }
+
+    #[test]
+    fn test_lookup_pricing_goose_gpt55_cache_write_is_none() {
+        // gpt-5.5 has cache_read but no cache_write in models.dev data
+        let p = lookup_pricing("goose-gpt-5-5").expect("goose-gpt-5-5 must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 5.0);
+        assert_eq!(p.output_usd_per_mtok, 30.0);
+        assert_eq!(p.cache_read_usd_per_mtok, Some(0.5));
+        assert_eq!(p.cache_write_usd_per_mtok, None);
+    }
+
+    #[test]
+    fn test_lookup_pricing_gpt5_pro_no_cache_fields() {
+        let p = lookup_pricing("gpt-5-pro").expect("gpt-5-pro must have pricing");
+        assert_eq!(p.input_usd_per_mtok, 15.0);
+        assert_eq!(p.output_usd_per_mtok, 120.0);
+        assert_eq!(p.cache_read_usd_per_mtok, None);
+        assert_eq!(p.cache_write_usd_per_mtok, None);
+    }
+
+    // -----------------------------------------------------------------------
+    // lookup_pricing — null guard cases
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_lookup_pricing_databricks_route_returns_none() {
+        // Databricks-prefixed IDs are corporate cost, never per-token visible
+        assert!(
+            lookup_pricing("databricks-claude-sonnet-5").is_none(),
+            "databricks-prefixed models must return None"
+        );
+    }
+
+    #[test]
+    fn test_lookup_pricing_unknown_model_returns_none() {
+        assert!(
+            lookup_pricing("unknown-model-xyz-9999").is_none(),
+            "unknown models must return None, never Some(0)"
+        );
+    }
+
+    #[test]
+    fn test_lookup_pricing_empty_string_returns_none() {
+        assert!(
+            lookup_pricing("").is_none(),
+            "empty string must return None"
+        );
+    }
+}

@@ -1397,44 +1397,430 @@ export function resolveModelCapabilities(
 // Write or check files
 // ---------------------------------------------------------------------------
 
-const outputs = [
+// Outputs are written after the pricing axis is built below — see outputsWithPricing.
+// (The outputs array is kept here as a reference; actual writing uses outputsWithPricing.)
+const _capabilityOnlyOutputs = [finalRustContent, tsContent]; // referenced below
+let checkFailed = false; // used by the pricing write loop below
+
+// ---------------------------------------------------------------------------
+// Pricing axis — resolver and code generation
+// ---------------------------------------------------------------------------
+//
+// Pricing is provider-agnostic: the same model costs the same regardless of
+// whether it is accessed via anthropic, openai, or goose-prefixed.  Databricks
+// routes are corporate-internal and always return null.
+//
+// Resolution order (2 steps, no provider fallback — unknown = null, not $0):
+//   1. Exact alias lookup: strip catalog prefix + normalize version separators,
+//      then exact match against pricing_exact_records[].raw_alias.
+//   2. Pricing rule match: same prefix/gpt5-token/gpt5-base matchers on the
+//      normalized alias, ordered by match_priority descending.
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalize version separators for pricing lookup.
+ * Converts digit-hyphen-digit → digit.digit so goose hyphenated IDs
+ * (e.g. "gpt-5-6-sol") align with dot-notation pricing rules ("gpt-5.6").
+ *
+ * Only replaces ASCII digit → hyphen → ASCII digit; leaves other hyphens alone.
+ */
+function normalizeVersionSeparators(s) {
+  return s.replace(/(\d)-(\d)/g, "$1.$2");
+}
+
+function pricingNormalize(rawModelId) {
+  const stripped = stripCatalogPrefix(rawModelId);
+  return normalizeVersionSeparators(stripped).toLowerCase();
+}
+
+const pricingRules = manifest.pricing_rules ?? [];
+const pricingExactRecords = manifest.pricing_exact_records ?? [];
+
+// Validate pricing_rules
+for (const rule of pricingRules) {
+  if (!rule.id || !rule.match_kind || !rule.match_value || rule.match_priority === undefined) {
+    throw new Error(`pricing rule missing required fields: ${JSON.stringify(rule)}`);
+  }
+  if (!rule.usd_per_mtok || typeof rule.usd_per_mtok.input !== "number") {
+    throw new Error(`pricing rule ${rule.id} missing usd_per_mtok.input`);
+  }
+}
+
+// Validate pricing_exact_records
+for (const rec of pricingExactRecords) {
+  if (!rec.raw_alias || !rec.usd_per_mtok || typeof rec.usd_per_mtok.input !== "number") {
+    throw new Error(`pricing exact record missing required fields: ${JSON.stringify(rec)}`);
+  }
+}
+
+function resolvePricing(rawModelId) {
+  const norm = pricingNormalize(rawModelId);
+
+  // Step 1: exact alias
+  for (const rec of pricingExactRecords) {
+    if (rec.raw_alias.toLowerCase() === norm) {
+      return { ...rec.usd_per_mtok, _source: "exact", _raw_alias: rec.raw_alias };
+    }
+  }
+
+  // Step 2: pricing rules (sorted by match_priority desc)
+  const sorted = [...pricingRules].sort((a, b) => b.match_priority - a.match_priority);
+  for (const rule of sorted) {
+    if (pricingRuleMatchesNorm(rule, norm)) {
+      return { ...rule.usd_per_mtok, _source: `rule:${rule.id}` };
+    }
+  }
+
+  return null;
+}
+
+function pricingRuleMatchesNorm(rule, norm) {
+  const token = rule.match_value.toLowerCase();
+  switch (rule.match_kind) {
+    case "prefix":
+      return norm.startsWith(token);
+    case "exact":
+      return norm === token;
+    case "gpt5-token":
+      return gpt5TokenMatches(norm, token);
+    case "gpt5-base":
+      return gpt5BaseMatches(norm, token);
+    default:
+      throw new Error(`unsupported pricing match_kind: ${rule.match_kind}`);
+  }
+}
+
+// Validate that all pricing rules resolve to themselves (sanity check)
+for (const rule of pricingRules) {
+  const result = resolvePricing(rule.match_value);
+  if (result === null) {
+    throw new Error(
+      `pricing rule ${rule.id} with match_value "${rule.match_value}" does not resolve via its own rule — check match_kind/match_value`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Build pricing coverage table for test corpus
+// ---------------------------------------------------------------------------
+
+function nullableFloat(v) {
+  if (v === null || v === undefined) return null;
+  return v;
+}
+
+// ---------------------------------------------------------------------------
+// Rust pricing generation
+// ---------------------------------------------------------------------------
+
+function rustOptionFloat(v) {
+  if (v === null || v === undefined) return "None";
+  const f = Number(v);
+  // Emit as float literal: if integer value, add .0 suffix
+  const s = Number.isInteger(f) ? `${f}.0_f64` : `${f}_f64`;
+  return `Some(${s})`;
+}
+
+function rustFloat(v) {
+  const f = Number(v);
+  return Number.isInteger(f) ? `${f}.0` : `${f}`;
+}
+
+function emitRustPricingResult(p, indent = "    ") {
+  const i = indent;
+  return [
+    `${i}ModelPricing {`,
+    `${i}    input_usd_per_mtok: ${rustFloat(p.input)},`,
+    `${i}    output_usd_per_mtok: ${rustFloat(p.output)},`,
+    `${i}    cache_read_usd_per_mtok: ${rustOptionFloat(p.cache_read)},`,
+    `${i}    cache_write_usd_per_mtok: ${rustOptionFloat(p.cache_write)},`,
+    `${i}}`,
+  ].join("\n");
+}
+
+// Build exact pricing match arms
+const rustPricingExactArms = pricingExactRecords.map((rec) => {
+  const p = rec.usd_per_mtok;
+  return (
+    `        // exact: ${rec.raw_alias}\n` +
+    `        "${rec.raw_alias.toLowerCase()}" => Some(\n${emitRustPricingResult(p, "            ")}\n        ),`
+  );
+});
+
+// Build pricing rule match arms (sorted by priority desc)
+const sortedPricingRules = [...pricingRules].sort((a, b) => b.match_priority - a.match_priority);
+const rustPricingRuleArms = sortedPricingRules.map((rule) => {
+  const p = rule.usd_per_mtok;
+  const matchExpr = buildRustPricingMatchExpr(rule);
+  return (
+    `    // rule: ${rule.id}, priority: ${rule.match_priority}\n` +
+    `    if ${matchExpr} {\n` +
+    `        return Some(\n${emitRustPricingResult(p, "            ")}\n        );\n    }`
+  );
+});
+
+function buildRustPricingMatchExpr(rule) {
+  const token = rule.match_value.toLowerCase();
+  switch (rule.match_kind) {
+    case "prefix":
+      return `norm.starts_with("${token}")`;
+    case "exact":
+      return `norm == "${token}"`;
+    case "gpt5-token":
+      return `gpt5_token_matches_rs(norm, "${token}")`;
+    case "gpt5-base":
+      return `gpt5_base_matches_rs(norm, "${token}")`;
+    default:
+      throw new Error(`unsupported pricing match_kind: ${rule.match_kind}`);
+  }
+}
+
+const rustPricingContent = `
+// ---------------------------------------------------------------------------
+// Pricing axis — provider-agnostic USD/token rates
+// ---------------------------------------------------------------------------
+
+/// Per-model token pricing in USD per million tokens.
+/// All fields are USD / 1,000,000 tokens.
+///
+/// \`null\` fields mean the provider has not published a price for that token
+/// category — never treat them as zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_usd_per_mtok: f64,
+    pub output_usd_per_mtok: f64,
+    /// Cache-read price, if published. OpenAI models often omit this.
+    pub cache_read_usd_per_mtok: Option<f64>,
+    /// Cache-write price, if published. OpenAI models often omit this.
+    pub cache_write_usd_per_mtok: Option<f64>,
+}
+
+/// Normalize a raw model ID for pricing lookup:
+/// 1. Strip catalog prefix (goose-, databricks-, etc.) to the family token.
+/// 2. Convert digit-hyphen-digit → digit.digit (goose uses hyphens where
+///    OpenAI uses dots in version numbers, e.g. "gpt-5-6-sol" → "gpt-5.6-sol").
+/// 3. Lowercase.
+pub fn normalize_for_pricing(raw: &str) -> String {
+    let stripped = strip_catalog_prefix(raw);
+    // digit-hyphen-digit → digit.digit (version separator normalization)
+    let mut out = String::with_capacity(stripped.len());
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 2 < bytes.len()
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2].is_ascii_digit()
+        {
+            out.push(bytes[i] as char);
+            out.push('.');
+            i += 2; // skip the '-'; next loop iteration pushes bytes[i+2]
+        } else {
+            out.push(bytes[i].to_ascii_lowercase() as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Look up pricing for a raw model ID.
+///
+/// Returns \`None\` when the model is unrecognised — callers MUST treat
+/// \`None\` as "price unknown", never as "price zero".
+///
+/// Resolution order:
+///   1. Databricks-prefixed models always return None (corporate-internal cost).
+///   2. Exact alias match on the normalized alias (strip prefix + normalize separators).
+///   3. Pricing-rule prefix/token match on the same normalized alias.
+pub fn lookup_pricing(raw_model_id: &str) -> Option<ModelPricing> {
+    // Databricks-routed models: cost borne corporately, not visible per-token.
+    if raw_model_id.to_ascii_lowercase().starts_with("databricks-") {
+        return None;
+    }
+
+    let norm_owned = normalize_for_pricing(raw_model_id);
+    let norm = norm_owned.as_str();
+
+    // Step 1: exact alias
+    let exact = match norm {
+${rustPricingExactArms.join("\n")}
+        _ => None,
+    };
+    if exact.is_some() { return exact; }
+
+    // Step 2: pricing rules (ordered by priority desc)
+    #[allow(clippy::nonminimal_bool)]
+${rustPricingRuleArms.join("\n")}
+
+    None
+}
+`;
+
+const finalRustPricingContent = rustfmt(rustContent + rustGpt5Helpers + rustPricingContent);
+
+// ---------------------------------------------------------------------------
+// TypeScript pricing generation
+// ---------------------------------------------------------------------------
+
+function tsPricingField(v) {
+  if (v === null || v === undefined) return "null";
+  return `${v}`;
+}
+
+function emitTsPricingResult(p, indent = "  ") {
+  const i = indent;
+  return [
+    `{`,
+    `${i}  inputUsdPerMtok: ${p.input},`,
+    `${i}  outputUsdPerMtok: ${p.output},`,
+    `${i}  cacheReadUsdPerMtok: ${tsPricingField(p.cache_read)},`,
+    `${i}  cacheWriteUsdPerMtok: ${tsPricingField(p.cache_write)},`,
+    `${i}}`,
+  ].join(`\n${i}`);
+}
+
+// Build TS exact records map
+const tsPricingExactEntries = pricingExactRecords
+  .map((rec) => `  ["${rec.raw_alias.toLowerCase()}", ${emitTsPricingResult(rec.usd_per_mtok, "  ")}],`)
+  .join("\n");
+
+// Build TS pricing rule resolver
+function emitTsPricingRuleResolver() {
+  const sorted = [...pricingRules].sort((a, b) => b.match_priority - a.match_priority);
+  return sorted
+    .map((rule) => {
+      const matchExpr = buildTsPricingMatchExpr(rule);
+      return (
+        `  // rule: ${rule.id}, priority: ${rule.match_priority}\n` +
+        `  if (${matchExpr}) {\n` +
+        `    return ${emitTsPricingResult(rule.usd_per_mtok, "    ")};\n` +
+        `  }`
+      );
+    })
+    .join("\n");
+}
+
+function buildTsPricingMatchExpr(rule) {
+  const token = rule.match_value.toLowerCase();
+  switch (rule.match_kind) {
+    case "prefix":
+      return `norm.startsWith("${token}")`;
+    case "exact":
+      return `norm === "${token}"`;
+    case "gpt5-token":
+      return `gpt5TokenMatchesGenerated(norm, "${token}")`;
+    case "gpt5-base":
+      return `gpt5BaseMatchesGenerated(norm, "${token}")`;
+    default:
+      throw new Error(`unsupported pricing match_kind: ${rule.match_kind}`);
+  }
+}
+
+const tsPricingContent = `
+// ---------------------------------------------------------------------------
+// Pricing axis — provider-agnostic USD/token rates
+// ---------------------------------------------------------------------------
+
+/** Per-model token pricing, USD per million tokens. null = price not published. */
+export type ModelPricing = {
+  /** Input (fresh, non-cache) token price, USD/MTok. */
+  readonly inputUsdPerMtok: number;
+  /** Output token price, USD/MTok. */
+  readonly outputUsdPerMtok: number;
+  /** Cache-read token price, USD/MTok. null when provider has not published it. */
+  readonly cacheReadUsdPerMtok: number | null;
+  /** Cache-write (cache creation) token price, USD/MTok. null when not published. */
+  readonly cacheWriteUsdPerMtok: number | null;
+};
+
+/**
+ * Normalize a raw model ID for pricing lookup:
+ * 1. Strip catalog prefix (goose-, databricks-, etc.).
+ * 2. Convert digit-hyphen-digit → digit.digit (goose version-separator normalization).
+ * 3. Lowercase.
+ */
+export function normalizeForPricing(rawModelId: string): string {
+  const stripped = stripCatalogPrefix(rawModelId);
+  // digit-hyphen-digit → digit.digit
+  const normalized = stripped.replace(/(\\d)-(\\d)/g, "$1.$2");
+  return normalized.toLowerCase();
+}
+
+const PRICING_EXACT: Map<string, ModelPricing> = new Map([
+${tsPricingExactEntries}
+]);
+
+/**
+ * Look up pricing for a raw model ID.
+ *
+ * Returns \`null\` for unrecognised models — callers MUST treat null as
+ * "price unknown", never as zero cost.
+ *
+ * Databricks-routed models always return null — their cost is borne
+ * corporately and not visible per-token to the desktop.
+ */
+export function lookupModelPricing(rawModelId: string): ModelPricing | null {
+  const norm = normalizeForPricing(rawModelId);
+
+  // Step 1: exact alias
+  const exact = PRICING_EXACT.get(norm);
+  if (exact !== undefined) return exact;
+
+  // Step 2: pricing rules (ordered by priority desc)
+${emitTsPricingRuleResolver()}
+
+  return null;
+}
+`;
+
+// Standalone pricing TS file that imports stripCatalogPrefix from modelCapabilities
+const tsPricingFileContent = `// biome-ignore-all format: generated — do not edit by hand.
+// Regenerate with: node scripts/generate-model-capabilities.mjs
+// Source: scripts/model-capabilities.json
+//
+// Pricing axis: provider-agnostic USD/MTok rates for model cost estimation.
+// Consumers: agent-usage aggregation (Phase 4 of Usage v2 plan).
+import { stripCatalogPrefix } from "./modelCapabilities";
+${tsPricingContent}
+`;
+
+const outputsWithPricing = [
   {
     path: outputDirOverride
       ? join(outputDirOverride, "generated_model_capabilities.rs")
       : join(repoRoot, "crates", "buzz-agent", "src", "generated_model_capabilities.rs"),
-    content: finalRustContent,
-    label: "Rust",
+    content: finalRustPricingContent,
+    label: "Rust (with pricing)",
   },
   {
     path: outputDirOverride
       ? join(outputDirOverride, "modelCapabilities.ts")
-      : join(
-          repoRoot,
-          "desktop",
-          "src",
-          "features",
-          "agents",
-          "ui",
-          "modelCapabilities.ts",
-        ),
+      : join(repoRoot, "desktop", "src", "features", "agents", "ui", "modelCapabilities.ts"),
     content: tsContent,
     label: "TypeScript",
   },
+  {
+    path: outputDirOverride
+      ? join(outputDirOverride, "modelPricing.ts")
+      : join(repoRoot, "desktop", "src", "features", "agents", "ui", "modelPricing.ts"),
+    content: tsPricingFileContent,
+    label: "TypeScript Pricing",
+  },
 ];
 
-let checkFailed = false;
-for (const { path, content, label } of outputs) {
+let checkFailedPricing = false;
+for (const { path, content, label } of outputsWithPricing) {
   if (CHECK_MODE) {
     if (!existsSync(path)) {
       console.error(`CHECK FAILED: ${label} file does not exist: ${path}`);
-      checkFailed = true;
+      checkFailedPricing = true;
       continue;
     }
     const existing = readFileSync(path, "utf8");
     if (existing !== content) {
       console.error(`CHECK FAILED: ${label} file is stale: ${path}`);
       console.error("Run: node scripts/generate-model-capabilities.mjs  to regenerate.");
-      checkFailed = true;
+      checkFailedPricing = true;
     } else {
       console.log(`OK: ${label}`);
     }
@@ -1444,9 +1830,9 @@ for (const { path, content, label } of outputs) {
   }
 }
 
-if (CHECK_MODE && checkFailed) {
+if ((CHECK_MODE && checkFailed) || (CHECK_MODE && checkFailedPricing)) {
   process.exit(1);
 }
 if (!CHECK_MODE) {
-  console.log("Done. Generated 3 files.");
+  console.log("Done. Generated 3 files (Rust capabilities + TS capabilities + TS pricing).");
 }
